@@ -190,6 +190,11 @@ if(BUILD_TESTING)
   # uncomment the line when this package is not in a git repo
   #set(ament_cmake_cpplint_FOUND TRUE)
   ament_lint_auto_find_test_dependencies()
+
+  # Uses the UDP port of GigE Vision (3956), so only one at a time on a host
+  find_package(ament_cmake_ros REQUIRED)
+  ament_add_ros_isolated_pytest_test(test_camera_loss test/test_camera_loss.py TIMEOUT 120)
+  set_tests_properties(test_camera_loss PROPERTIES RUN_SERIAL TRUE)
 endif()
 
 ament_export_include_directories(include)

@@ -480,4 +480,8 @@ protected:
 #include "internal/impl/pylon_ros2_camera_dart.hpp"
 #include "internal/impl/pylon_ros2_camera_gige.hpp"
 #include "internal/impl/pylon_ros2_camera_gige_ace2.hpp"
+// The Blaze supplementary package of pylon is optional: without it the driver supports all other cameras
+#if __has_include(<pylon/BlazeInstantCamera.h>)
+#define PYLON_ROS2_CAMERA_HAVE_BLAZE
 #include "internal/impl/pylon_ros2_camera_blaze.hpp"
+#endif

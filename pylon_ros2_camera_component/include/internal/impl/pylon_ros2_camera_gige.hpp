@@ -503,7 +503,7 @@ GenApi::IFloat& PylonROS2GigECamera::exposureTime()
     }
     else
     {
-        throw std::runtime_error("Error while accessing exposure time in PylonROS2GigECamera");
+        throw FeatureNotAvailable("Error while accessing exposure time in PylonROS2GigECamera");
     }
 }
 
@@ -520,7 +520,7 @@ GigECameraTrait::GainType& PylonROS2GigECamera::gain()
     }*/
     else
     {
-        throw std::runtime_error("Error while accessing GainRaw in PylonROS2GigECamera");
+        throw FeatureNotAvailable("Error while accessing GainRaw in PylonROS2GigECamera");
     }
 }
 
@@ -617,7 +617,7 @@ GenApi::IFloat& PylonROS2GigECamera::autoExposureTimeLowerLimit()
     }
     else
     {
-        throw std::runtime_error("Error while accessing auto exposure time lower limit in PylonROS2GigECamera");
+        throw FeatureNotAvailable("Error while accessing auto exposure time lower limit in PylonROS2GigECamera");
     }
 }
 
@@ -634,7 +634,7 @@ GenApi::IFloat& PylonROS2GigECamera::autoExposureTimeUpperLimit()
     }
     else
     {
-        throw std::runtime_error("Error while accessing auto exposure time upper limit in PylonROS2GigECamera");
+        throw FeatureNotAvailable("Error while accessing auto exposure time upper limit in PylonROS2GigECamera");
     }
 }
 
@@ -647,7 +647,7 @@ GenApi::IInteger& PylonROS2GigECamera::autoGainLowerLimit()
     }
     else
     {
-        throw std::runtime_error("Error while accessing AutoGainRawLowerLimit in PylonROS2GigECamera");
+        throw FeatureNotAvailable("Error while accessing AutoGainRawLowerLimit in PylonROS2GigECamera");
     }
 }
 
@@ -660,7 +660,7 @@ GenApi::IInteger& PylonROS2GigECamera::autoGainUpperLimit()
     }
     else
     {
-        throw std::runtime_error("Error while accessing AutoGainRawUpperLimit in PylonROS2GigECamera");
+        throw FeatureNotAvailable("Error while accessing AutoGainRawUpperLimit in PylonROS2GigECamera");
     }
 }
 
@@ -677,7 +677,7 @@ GenApi::IFloat& PylonROS2GigECamera::resultingFrameRate()
     }
     else
     {
-        throw std::runtime_error("Error while accessing ResultingFrameRate or ResultingFrameRateAbs in PylonROS2GigECamera");
+        throw FeatureNotAvailable("Error while accessing ResultingFrameRate or ResultingFrameRateAbs in PylonROS2GigECamera");
     }
 }
 
@@ -694,7 +694,7 @@ GigECameraTrait::AutoTargetBrightnessType& PylonROS2GigECamera::autoTargetBright
     }**/
     else
     {
-        throw std::runtime_error("Error while accessing AutoTargetValue/AutoTargetBrightness in PylonROS2GigECamera");
+        throw FeatureNotAvailable("Error while accessing AutoTargetValue/AutoTargetBrightness in PylonROS2GigECamera");
     }
 }
 

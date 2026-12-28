@@ -169,8 +169,10 @@ std::unique_ptr<PylonROS2Camera> createFromDevice(PYLON_CAM_TYPE cam_type, Pylon
             return std::make_unique<PylonROS2USBCamera>(device);
         case DART:
             return std::make_unique<PylonROS2DARTCamera>(device);
+#ifdef PYLON_ROS2_CAMERA_HAVE_BLAZE
         case BLAZE:
             return std::make_unique<PylonROS2BlazeCamera>(device);
+#endif
         case UNKNOWN:
         default:
             return nullptr;

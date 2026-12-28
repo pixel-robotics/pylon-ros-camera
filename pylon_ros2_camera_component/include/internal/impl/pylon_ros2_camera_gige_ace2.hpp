@@ -393,7 +393,7 @@ GenApi::IFloat& PylonROS2GigEAce2Camera::gain()
         return cam_->Gain; // GigE ace 1
     } else
     {
-        throw std::runtime_error("Error while accessing Gain in PylonROS2GigEAce2Camera");
+        throw FeatureNotAvailable("Error while accessing Gain in PylonROS2GigEAce2Camera");
     }
 }
 
@@ -405,7 +405,7 @@ GenApi::IFloat& PylonROS2GigEAce2Camera::autoGainLowerLimit()
     }
     else
     {
-        throw std::runtime_error("Error while accessing AutoGainLowerLimit in PylonROS2GigEAce2Camera");
+        throw FeatureNotAvailable("Error while accessing AutoGainLowerLimit in PylonROS2GigEAce2Camera");
     }
 }
 
@@ -417,7 +417,7 @@ GenApi::IFloat& PylonROS2GigEAce2Camera::autoGainUpperLimit()
     }
     else
     {
-        throw std::runtime_error("Error while accessing AutoGainUpperLimit in PylonROS2GigEAce2Camera");
+        throw FeatureNotAvailable("Error while accessing AutoGainUpperLimit in PylonROS2GigEAce2Camera");
     }
 }
 
@@ -437,7 +437,7 @@ GenApi::IFloat& PylonROS2GigEAce2Camera::resultingFrameRate()
     }
     else
     {
-        throw std::runtime_error("Error while accessing ResultingFrameRate in PylonROS2GigECamera");
+        throw FeatureNotAvailable("Error while accessing ResultingFrameRate in PylonROS2GigECamera");
     }
 }
 

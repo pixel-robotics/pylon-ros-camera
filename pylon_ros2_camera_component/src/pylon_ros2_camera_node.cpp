@@ -34,6 +34,8 @@
 
 #include "pylon_ros2_camera_node.hpp"
 
+#include <algorithm>
+
 
 namespace pylon_ros2_camera
 {
@@ -41,6 +43,14 @@ namespace pylon_ros2_camera
 namespace
 {
     static const rclcpp::Logger LOGGER = rclcpp::get_logger("basler.pylon.ros2.pylon_ros2_camera_node");
+
+    using namespace std::chrono_literals;
+
+    // Pause before the first attempt to connect a camera that is away. It doubles up to the maximum
+    // and starts again once the camera has worked for kStableAfter.
+    constexpr std::chrono::duration<double> kFirstRetry = 1s;
+    constexpr std::chrono::duration<double> kMaxRetry = 10s;
+    constexpr std::chrono::duration<double> kStableAfter = 30s;
 }
 
 PylonROS2CameraNode::PylonROS2CameraNode(const rclcpp::NodeOptions& options)
@@ -66,25 +76,43 @@ PylonROS2CameraNode::PylonROS2CameraNode(const rclcpp::NodeOptions& options)
   //RCUTILS_LOG_SEVERITY_ERROR
   //RCUTILS_LOG_SEVERITY_FATAL
 
+  this->camera_name_ = this->get_namespace();
+  this->camera_name_.erase(0, 1);
+  if (this->camera_name_.empty())
+  {
+    this->camera_name_ = this->get_name();
+  }
+  this->away_since_ = std::chrono::steady_clock::now();
+
   // initializing the interfaces
   this->initInterfaces();
 
-  // initialize camera instance and start grabbing
-  if (!this->init())
-    return;
+  // One attempt here, so that the camera usually runs when the node is loaded. A missing camera must
+  // not hold up the process that loads the node: the spinning thread goes on trying.
+  if (this->connectCamera())
+  {
+    RCLCPP_INFO_STREAM(LOGGER, "Start image grabbing if node connects to topic with a spinning rate of: " << this->frameRate() << " Hz");
+  }
 
   // starting spinning thread
-  RCLCPP_INFO_STREAM(LOGGER, "Start image grabbing if node connects to topic with a spinning rate of: " << this->frameRate() << " Hz");
-  this->stop_spinning_ = false;
   this->spin_thread_ = std::thread(&PylonROS2CameraNode::spin, this);
 }
 
 PylonROS2CameraNode::~PylonROS2CameraNode()
 {
-  this->stop_spinning_ = true;
+  {
+    std::lock_guard<std::mutex> lock(this->stop_mutex_);
+    this->stop_requested_ = true;
+  }
+  this->stop_cv_.notify_all();
   if (this->spin_thread_.joinable())
   {
     this->spin_thread_.join();
+  }
+  // no new action starts: they and the services are called by the executor, which no longer has this node
+  {
+    std::unique_lock<std::mutex> lock(this->stop_mutex_);
+    this->stop_cv_.wait(lock, [this]() {return this->active_actions_ == 0;});
   }
 
   if (this->img_rect_pub_)
@@ -116,7 +144,7 @@ const std::string& PylonROS2CameraNode::cameraFrame() const
   return this->pylon_camera_parameter_set_.cameraFrame();
 }
 
-bool PylonROS2CameraNode::init()
+bool PylonROS2CameraNode::connectCamera()
 {
   // reading all necessary parameter to open the desired camera from the
   // ros-parameter-server. In case that invalid parameter values can be
@@ -124,26 +152,151 @@ bool PylonROS2CameraNode::init()
   // These parameters furthermore contain the intrinsic calibration matrices,
   // in case they are provided
   this->pylon_camera_parameter_set_.readFromRosParameterServer(*this);
-  
-  // creating the target PylonCamera-Object with the specified
-  // device_user_id, registering the Software-Trigger-Mode, starting the
-  // communication with the device and enabling the desired startup-settings
-  if (!this->initAndRegister())
+
+  bool connected = false;
+  std::string error = this->withCamera([&]()
+    {
+      // creating the target PylonCamera-Object with the specified
+      // device_user_id, registering the Software-Trigger-Mode, starting the
+      // communication with the device and enabling the desired startup-settings
+      if (!this->initAndRegister())
+      {
+        return;
+      }
+
+      // starting the grabbing procedure with the desired image-settings
+      if (!this->startGrabbing())
+      {
+        this->cm_status_.status_msg = "Error while trying to start grabbing";
+        return;
+      }
+
+      this->restoreRuntimeSettings();
+      connected = true;
+    });
+
+  if (!connected)
   {
-    RCLCPP_ERROR(LOGGER, "Error when trying to init and register. Shutting down now.");
-    rclcpp::shutdown();
+    this->pylon_camera_.reset();
+    if (error.empty())
+    {
+      error = this->cm_status_.status_msg;
+    }
+    std::lock_guard<std::mutex> lock(this->away_reason_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (error != this->away_reason_ || now - this->last_retry_log_ > 60s)
+    {
+      RCLCPP_WARN(LOGGER, "%s: not connected (%s), still trying", this->camera_name_.c_str(), error.c_str());
+      this->last_retry_log_ = now;
+    }
+    this->away_reason_ = error;
     return false;
   }
 
-  // starting the grabbing procedure with the desired image-settings
-  if (!this->startGrabbing())
-  {
-    RCLCPP_ERROR(LOGGER, "Error when trying to start grabbing. Shutting down now.");
-    rclcpp::shutdown();
-    return false;
-  }
-
+  this->cm_status_.status_id = pylon_ros2_camera_interfaces::msg::ComponentStatus::RUNNING;
+  this->cm_status_.status_msg = "running";
+  this->available_since_ = std::chrono::steady_clock::now();
+  this->camera_available_ = true;
   return true;
+}
+
+void PylonROS2CameraNode::cameraAway(const std::string& reason)
+{
+  RCLCPP_ERROR(LOGGER, "%s: camera away (%s), trying to reconnect", this->camera_name_.c_str(), reason.c_str());
+  {
+    std::lock_guard<std::mutex> lock(this->away_reason_mutex_);
+    this->away_reason_ = reason;
+  }
+  this->away_since_ = std::chrono::steady_clock::now();
+  this->camera_available_ = false;
+
+  this->cm_status_.status_id = pylon_ros2_camera_interfaces::msg::ComponentStatus::ERROR;
+  this->cm_status_.status_msg = "Camera is disconnected, trying now to reconnect";
+  if (this->pylon_camera_parameter_set_.enable_status_publisher_)
+  {
+    this->component_status_pub_->publish(this->cm_status_);
+  }
+
+  // a service or an action may still be using it
+  std::lock_guard<std::recursive_mutex> lock(this->grab_mutex_);
+  this->pylon_camera_.reset();
+}
+
+void PylonROS2CameraNode::restoreRuntimeSettings()
+{
+  std::vector<std::pair<std::string, std::function<bool()>>> settings;
+  {
+    std::lock_guard<std::mutex> lock(this->runtime_settings_mutex_);
+    settings = this->runtime_settings_;
+  }
+  if (settings.empty())
+  {
+    return;
+  }
+
+  // some of them, e.g. the trigger mode, can only be made while the camera is not grabbing
+  const bool grabbing_called = std::any_of(settings.begin(), settings.end(), [](const auto& setting)
+    {
+      return setting.first == "~/start_grabbing" || setting.first == "~/stop_grabbing";
+    });
+  this->grabbingStopping();
+  for (const auto& [service_name, make_setting] : settings)
+  {
+    // one that fails must not keep the camera from coming back
+    bool success = false;
+    const std::string error = this->withCamera([&success, &make_setting = make_setting]() {success = make_setting();});
+    RCLCPP_INFO(LOGGER, "%s: setting of %s made again: %s", this->camera_name_.c_str(), service_name.c_str(),
+      success ? "done" : ("failed " + error).c_str());
+  }
+  if (!grabbing_called)
+  {
+    this->pylon_camera_->grabbingStarting();
+  }
+}
+
+std::string PylonROS2CameraNode::withCamera(const std::function<void()>& function) const
+{
+  try
+  {
+    function();
+    return "";
+  }
+  catch (const GenICam::GenericException& e)
+  {
+    const std::string description = e.GetDescription();
+    return description.empty() ? "pylon exception without description" : description;
+  }
+  catch (const FeatureNotAvailable& e)
+  {
+    return e.what();
+  }
+}
+
+bool PylonROS2CameraNode::waitForStop(const std::chrono::duration<double>& duration) const
+{
+  std::unique_lock<std::mutex> lock(this->stop_mutex_);
+  return this->stop_cv_.wait_for(lock, duration, [this]() {return this->stop_requested_;});
+}
+
+bool PylonROS2CameraNode::isCameraSetting(const std::string& service_name)
+{
+  for (const char* prefix : {"~/set_", "~/enable_", "~/activate_", "~/load_", "~/start_grabbing", "~/stop_grabbing"})
+  {
+    if (service_name.rfind(prefix, 0) == 0)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+void PylonROS2CameraNode::rememberSetting(const std::string& service_name, std::function<bool()> make_setting)
+{
+  std::lock_guard<std::mutex> lock(this->runtime_settings_mutex_);
+  auto& settings = this->runtime_settings_;
+  settings.erase(std::remove_if(settings.begin(), settings.end(),
+    [&](const auto& setting) {return setting.first == service_name;}), settings.end());
+  settings.emplace_back(service_name, std::move(make_setting));
 }
 
 void PylonROS2CameraNode::initInterfaces()
@@ -259,7 +412,8 @@ void PylonROS2CameraNode::initServices()
   this->set_roi_srv_ = this->create_service<SetROISrv>(srv_name, std::bind(&PylonROS2CameraNode::setROICallback, this, _1, _2));
   
   srv_name = srv_prefix + "set_sleeping";
-  this->set_sleeping_srv_ = this->create_service<SetSleepingSrv>(srv_name, std::bind(&PylonROS2CameraNode::setSleepingCallback, this, _1, _2));
+  // does not use the camera, so it also works while that is away
+  this->set_sleeping_srv_ = rclcpp::Node::create_service<SetSleepingSrv>(srv_name, std::bind(&PylonROS2CameraNode::setSleepingCallback, this, _1, _2));
   
   srv_name = srv_prefix + "set_white_balance";
   this->set_white_balance_srv_ = this->create_service<SetWhiteBalanceSrv>(srv_name, std::bind(&PylonROS2CameraNode::setWhiteBalanceCallback, this, _1, _2));
@@ -560,8 +714,11 @@ void PylonROS2CameraNode::initDiagnostics()
 {
   using namespace std::chrono_literals;
 
-  this->diagnostics_updater_.setHardwareID("none");
-  this->diagnostics_updater_.add("camera_availability", this, &PylonROS2CameraNode::createDiagnostics);
+  this->diagnostics_updater_.setHardwareID(this->camera_name_);
+  // With the camera's namespace in the name: the drivers of several cameras have the same node name, and
+  // an aggregator would show only one of them.
+  const bool has_namespace = this->camera_name_ != this->get_name();
+  this->diagnostics_updater_.add((has_namespace ? this->camera_name_ + " " : "") + "camera_availability", this, &PylonROS2CameraNode::createDiagnostics);
   this->diagnostics_updater_.add("intrinsic_calibration", this, &PylonROS2CameraNode::createCameraInfoDiagnostics);
 
   auto diagnostics_trigger = this->create_wall_timer(2000ms, std::bind(&PylonROS2CameraNode::diagnosticsTimerCallback, this));
@@ -585,40 +742,10 @@ bool PylonROS2CameraNode::initAndRegister()
       this->component_status_pub_->publish(this->cm_status_);
     }
 
-    RCLCPP_WARN_STREAM(LOGGER, "Failed to connect camera device with device user id: "<< this->pylon_camera_parameter_set_.deviceUserID() << ". "
-                            << "Wait and retry to connect until the specified camera is available...");
-
-    // wait and retry until a camera is present
-    rclcpp::Time end = rclcpp::Node::now() + std::chrono::duration<double>(15);
-    rclcpp::Rate r(0.5);
-    while (rclcpp::ok() && this->pylon_camera_ == nullptr)
-    {
-      this->pylon_camera_ = PylonROS2Camera::create(this->pylon_camera_parameter_set_.deviceUserID());
-      if (this->pylon_camera_ == nullptr)
-      {
-        RCLCPP_WARN_STREAM(LOGGER, "Failed to connect camera device with device user id: "<< this->pylon_camera_parameter_set_.deviceUserID() << ". "
-                                    << "Trying again in a bit...");
-      }
-
-      if (rclcpp::Node::now() > end)
-      {
-        RCLCPP_WARN_STREAM(LOGGER, "No available camera. Keep waiting and trying...");
-        this->cm_status_.status_id = pylon_ros2_camera_interfaces::msg::ComponentStatus::ERROR;
-        this->cm_status_.status_msg = "No available camera";
-
-        if (this->pylon_camera_parameter_set_.enable_status_publisher_)
-        {
-          this->component_status_pub_->publish(this->cm_status_);
-        }
-
-        end = rclcpp::Node::now() + std::chrono::duration<double>(15);
-      }
-
-      r.sleep();
-    }
+    return false;
   }
 
-  if (this->pylon_camera_ != nullptr && this->pylon_camera_parameter_set_.deviceUserID().empty())
+  if (this->pylon_camera_parameter_set_.deviceUserID().empty())
   {
     this->pylon_camera_parameter_set_.setDeviceUserId(*this, this->pylon_camera_->deviceUserID());
     this->cm_status_.status_id = pylon_ros2_camera_interfaces::msg::ComponentStatus::RUNNING;
@@ -627,11 +754,6 @@ bool PylonROS2CameraNode::initAndRegister()
     {
       this->component_status_pub_->publish(this->cm_status_);
     }
-  }
-
-  if (!rclcpp::ok())
-  {
-    return false;
   }
 
   if (!this->pylon_camera_->registerCameraConfiguration())
@@ -698,7 +820,7 @@ bool PylonROS2CameraNode::startGrabbing()
   for (int i = 0; i < static_cast<int>(num_user_outputs); ++i)
   {
     const std::string srv_name = std::string("~/set_user_output_") + std::to_string(i);
-    if (!this->serviceExists(srv_name))
+    if (!this->set_user_output_srvs_.at(i))
     {
       this->set_user_output_srvs_.at(i) = this->create_service<SetBoolSrv>(
         srv_name,
@@ -709,7 +831,7 @@ bool PylonROS2CameraNode::startGrabbing()
     }
     
     const std::string srv_name_af = std::string("~/activate_autoflash_output_") + std::to_string(i);
-    if (!this->serviceExists(srv_name_af))
+    if (!this->set_user_output_srvs_.at(num_user_outputs + i))
     {
       this->set_user_output_srvs_.at(num_user_outputs + i) = this->create_service<SetBoolSrv>(
         srv_name_af,
@@ -956,9 +1078,49 @@ bool PylonROS2CameraNode::startGrabbing()
 
 void PylonROS2CameraNode::spin()
 {
+  auto retry = kFirstRetry;
+  // no pause while the camera is connected
+  while (!this->waitForStop(this->camera_available_ ? 0s : retry) && rclcpp::ok())
+  {
+    try
+    {
+      if (this->camera_available_)
+      {
+        const std::string error = this->withCamera([this]() {this->grabWhileConnected();});
+        if (!error.empty())
+        {
+          this->cameraAway(error);
+        }
+        const bool was_stable = std::chrono::steady_clock::now() - this->available_since_ > kStableAfter;
+        retry = was_stable ? kFirstRetry : retry;
+        continue;
+      }
+
+      retry = std::min(2 * retry, kMaxRetry);
+      if (this->connectCamera())
+      {
+        RCLCPP_INFO(LOGGER, "%s: camera connected, it was away for %.1f s", this->camera_name_.c_str(),
+          std::chrono::duration<double>(this->available_since_ - this->away_since_).count());
+      }
+    }
+    catch (const std::exception& e)
+    {
+      if (rclcpp::ok())
+      {
+        throw;
+      }
+      // rclcpp throws once its context is shut down, e.g. for a service created while connecting
+      RCLCPP_INFO(LOGGER, "%s: grabbing ends with the shutdown (%s)", this->camera_name_.c_str(), e.what());
+      return;
+    }
+  }
+}
+
+void PylonROS2CameraNode::grabWhileConnected()
+{
   double frame_step = 1.0 / this->frameRate();
 
-  while (!this->stop_spinning_ && rclcpp::ok())
+  while (!this->waitForStop(0s) && rclcpp::ok())
   {
     double start_time = rclcpp::Clock().now().seconds();
     double tdiff; // used to compute time difference during the grabbing process
@@ -967,31 +1129,8 @@ void PylonROS2CameraNode::spin()
     // the call time cost to isCamRemoved() is unsignificant with respect to the grabbing frame rate
     if (this->pylon_camera_->isCamRemoved())
     {
-      RCLCPP_ERROR(LOGGER, "Camera is disconnected, trying now to reconnect");
-
-      this->cm_status_.status_id = pylon_ros2_camera_interfaces::msg::ComponentStatus::ERROR;
-      this->cm_status_.status_msg = "Camera is disconnected, trying now to reconnect";
-
-      if (this->pylon_camera_parameter_set_.enable_status_publisher_)
-      {
-        this->component_status_pub_->publish(this->cm_status_);
-      }
-
-      if (this->pylon_camera_ != nullptr)
-      {
-        this->pylon_camera_.reset();
-      }
-
-      // Possible issue here: ROS2 does not allow to shutdown services
-      // Services are shutdown in the ROS 1 pylon version at this level
-      this->set_user_output_srvs_.clear();
-
-      rclcpp::Rate r(0.5);
-      r.sleep();
-
-      this->init();
-
-      continue;
+      this->cameraAway("connection lost");
+      return;
     }
 
     // grab
@@ -1278,7 +1417,6 @@ bool PylonROS2CameraNode::setExposure(const float& target_exposure, float& reach
   else  // retry till timeout
   {
     // wait for max 5s till the cam has updated the exposure
-    rclcpp::Rate r(10.0);
     rclcpp::Time timeout(rclcpp::Node::now() + std::chrono::duration<double>(5));
     while (rclcpp::ok())
     {
@@ -1292,7 +1430,7 @@ bool PylonROS2CameraNode::setExposure(const float& target_exposure, float& reach
       {
           break;
       }
-      r.sleep();
+      this->waitForStop(100ms);
     }
     RCLCPP_ERROR_STREAM(LOGGER, "Error in setExposure(): Unable to set target"
       << " exposure before timeout");
@@ -1558,7 +1696,6 @@ bool PylonROS2CameraNode::setGain(const float& target_gain, float& reached_gain)
   else  // retry till timeout
   {
     // wait for max 10s till the cam has updated the exposure
-    rclcpp::Rate r(10.0);
     rclcpp::Time timeout(rclcpp::Node::now() + std::chrono::duration<double>(5));
     while (rclcpp::ok())
     {
@@ -1571,7 +1708,7 @@ bool PylonROS2CameraNode::setGain(const float& target_gain, float& reached_gain)
       {
         break;
       }
-      r.sleep();
+      this->waitForStop(100ms);
     }
 
     RCLCPP_ERROR_STREAM(LOGGER, "Error in setGain(): Unable to set target gain before timeout");
@@ -1602,7 +1739,6 @@ bool PylonROS2CameraNode::setGamma(const float& target_gamma, float& reached_gam
   else  // retry till timeout
   {
     // wait for max 10s till the cam has updated the gamma value
-    rclcpp::Rate r(10.0);
     rclcpp::Time timeout(rclcpp::Node::now() + std::chrono::duration<double>(5));
     while (rclcpp::ok())
     {
@@ -1615,7 +1751,7 @@ bool PylonROS2CameraNode::setGamma(const float& target_gamma, float& reached_gam
       {
         break;
       }
-      r.sleep();
+      this->waitForStop(100ms);
     }
 
     RCLCPP_ERROR_STREAM(LOGGER, "Error in setGamma(): Unable to set target gamma before timeout");
@@ -1691,7 +1827,6 @@ bool PylonROS2CameraNode::setBinningX(const std::size_t& target_binning_x,
   if (!this->pylon_camera_->setBinningX(target_binning_x, reached_binning_x))
   {
     // retry till timeout
-    rclcpp::Rate r(10.0);
     rclcpp::Time timeout(rclcpp::Node::now() + std::chrono::duration<double>(2));
     while (rclcpp::ok())
     {
@@ -1714,7 +1849,7 @@ bool PylonROS2CameraNode::setBinningX(const std::size_t& target_binning_x,
         return false;
       }
 
-      r.sleep();
+      this->waitForStop(100ms);
     }
   }
   
@@ -1740,7 +1875,6 @@ bool PylonROS2CameraNode::setBinningY(const std::size_t& target_binning_y,
   if (!this->pylon_camera_->setBinningY(target_binning_y, reached_binning_y))
   {
     // retry till timeout
-    rclcpp::Rate r(10.0);
     rclcpp::Time timeout(rclcpp::Node::now() + std::chrono::duration<double>(2));
     while (rclcpp::ok())
     {
@@ -1761,7 +1895,7 @@ bool PylonROS2CameraNode::setBinningY(const std::size_t& target_binning_y,
         this->img_raw_msg_.step = this->img_raw_msg_.width * this->pylon_camera_->imagePixelDepth();
         return false;
       }
-      r.sleep();
+      this->waitForStop(100ms);
     }
   }
 
@@ -4481,9 +4615,8 @@ void PylonROS2CameraNode::handleGrabRawImagesActionGoalAccepted(const std::share
 {
   RCLCPP_DEBUG(LOGGER, "PylonROS2CameraNode::handleGrabRawImagesActionGoalAccepted -> Goal has been accepted, starting the thread");
 
-  using namespace std::placeholders;
   // this needs to return quickly to avoid blocking the executor, so spin up a new thread
-  std::thread{std::bind(&PylonROS2CameraNode::executeGrabRawImagesAction, this, _1), goal_handle}.detach();
+  this->runAction<GrabImagesAction>(goal_handle, &PylonROS2CameraNode::executeGrabRawImagesAction);
 }
 
 void PylonROS2CameraNode::executeGrabRawImagesAction(const std::shared_ptr<GrabImagesGoalHandle> goal_handle)
@@ -4508,9 +4641,8 @@ void PylonROS2CameraNode::handleGrabRectImagesActionGoalAccepted(const std::shar
 {
   RCLCPP_DEBUG(LOGGER, "PylonROS2CameraNode::handleGrabRectImagesActionGoalAccepted -> Goal has been accepted, starting the thread");
 
-  using namespace std::placeholders;
   // this needs to return quickly to avoid blocking the executor, so spin up a new thread
-  std::thread{std::bind(&PylonROS2CameraNode::executeGrabRectImagesAction, this, _1), goal_handle}.detach();
+  this->runAction<GrabImagesAction>(goal_handle, &PylonROS2CameraNode::executeGrabRectImagesAction);
 }
 
 void PylonROS2CameraNode::executeGrabRectImagesAction(const std::shared_ptr<GrabImagesGoalHandle> goal_handle)
@@ -4577,9 +4709,8 @@ void PylonROS2CameraNode::handleGrabBlazeDataActionGoalAccepted(const std::share
 {
   RCLCPP_DEBUG(LOGGER, "PylonROS2CameraNode::handleGrabBlazeDataActionGoalAccepted -> Goal has been accepted, starting the thread");
 
-  using namespace std::placeholders;
   // this needs to return quickly to avoid blocking the executor, so spin up a new thread
-  std::thread{std::bind(&PylonROS2CameraNode::executeGrabBlazeDataAction, this, _1), goal_handle}.detach();
+  this->runAction<GrabBlazeDataAction>(goal_handle, &PylonROS2CameraNode::executeGrabBlazeDataAction);
 }
 
 void PylonROS2CameraNode::executeGrabBlazeDataAction(const std::shared_ptr<GrabBlazeDataGoalHandle> goal_handle)
@@ -4713,27 +4844,15 @@ void PylonROS2CameraNode::executeGrabBlazeDataAction(const std::shared_ptr<GrabB
 
 void PylonROS2CameraNode::createDiagnostics(diagnostic_updater::DiagnosticStatusWrapper &stat)
 {
-  if (this->pylon_camera_parameter_set_.deviceUserID().empty())
+  if (this->camera_available_)
   {
-      return;
+    stat.summary(diagnostic_msgs::msg::DiagnosticStatus::OK, "Device is connected");
+    return;
   }
 
-  if (this->pylon_camera_)
-  {
-      this->diagnostics_updater_.setHardwareID(this->pylon_camera_->deviceUserID());
-      stat.summary(diagnostic_msgs::msg::DiagnosticStatus::OK, "Device is connected");
-  }
-  else
-  {
-      this->diagnostics_updater_.setHardwareID(this->pylon_camera_parameter_set_.deviceUserID());
-      stat.summary(diagnostic_msgs::msg::DiagnosticStatus::ERROR, "No camera connected");
-      this->cm_status_.status_id = pylon_ros2_camera_interfaces::msg::ComponentStatus::ERROR;
-      this->cm_status_.status_msg = "No camera connected";
-      if (this->pylon_camera_parameter_set_.enable_status_publisher_)
-      {
-          this->component_status_pub_->publish(this->cm_status_);
-      }
-  }
+  std::lock_guard<std::mutex> lock(this->away_reason_mutex_);
+  stat.summary(diagnostic_msgs::msg::DiagnosticStatus::ERROR, "No camera connected, trying to reconnect");
+  stat.add("Reason", this->away_reason_);
 }
 
 void PylonROS2CameraNode::createCameraInfoDiagnostics(diagnostic_updater::DiagnosticStatusWrapper &stat)
@@ -4751,22 +4870,6 @@ void PylonROS2CameraNode::createCameraInfoDiagnostics(diagnostic_updater::Diagno
 void PylonROS2CameraNode::diagnosticsTimerCallback()
 {
   this->diagnostics_updater_.force_update();
-}
-
-bool PylonROS2CameraNode::serviceExists(const std::string& service_name)
-{
-  std::map<std::string, std::vector<std::string>> results = rclcpp::Node::get_service_names_and_types();
-  std::map<std::string, std::vector<std::string>>::iterator it;
-  for (it = results.begin(); it != results.end(); it++)
-  {
-    //std::cout << it->first << " vs " << service_name << std::endl;
-    if (it->first == service_name)
-    {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 void PylonROS2CameraNode::setupSamplingIndices(std::vector<std::size_t>& indices,
@@ -5197,7 +5300,6 @@ bool PylonROS2CameraNode::waitForCamera(const std::chrono::duration<double>& tim
 {
   bool result = false;
   rclcpp::Time start_time = rclcpp::Node::now();
-  rclcpp::Rate r(0.02);
 
   while (rclcpp::ok())
   {
@@ -5218,7 +5320,7 @@ bool PylonROS2CameraNode::waitForCamera(const std::chrono::duration<double>& tim
           return false;
         }
       }
-      r.sleep();
+      this->waitForStop(100ms);
     }
   }
   return result;
