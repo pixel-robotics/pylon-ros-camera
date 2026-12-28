@@ -95,11 +95,16 @@
 #include <diagnostic_updater/diagnostic_updater.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 
@@ -158,9 +163,132 @@ public:
 protected:
   
   /**
-   * @brief initialize the camera and the node. Calls ros::shutdown if an error occurs.
+   * @brief One attempt to connect the camera, configure it and start grabbing.
+   * @return false if that failed. The camera is closed then and the reason is kept for the diagnostics.
    */
-  bool init();
+  bool connectCamera();
+
+  /**
+   * @brief The camera is gone or no longer answers: closes it. The spinning thread connects it again.
+   */
+  void cameraAway(const std::string& reason);
+
+  /**
+   * @brief Makes the settings again that were made through services
+   */
+  void restoreRuntimeSettings();
+
+  /**
+   * @brief Calls a function that uses the camera.
+   * @return empty, or the description of the pylon / GenICam exception. All others pass.
+   */
+  std::string withCamera(const std::function<void()>& function) const;
+
+  /**
+   * @brief Waits, at most until the node is destroyed.
+   * @return true if the node is being destroyed
+   */
+  bool waitForStop(const std::chrono::duration<double>& duration) const;
+
+  /**
+   * @brief Whether a service (its name) makes a setting that a camera loses when it is disconnected
+   */
+  static bool isCameraSetting(const std::string& service_name);
+
+  void rememberSetting(const std::string& service_name, std::function<bool()> make_setting);
+
+  /**
+   * @brief Hides rclcpp::Node::create_service, so that every service of this node is safe while the
+   * camera is away: it answers at once, without success, and a setting is made when the camera is
+   * back. An exception of the camera ends the call, not the process.
+   */
+  template<typename ServiceT, typename CallbackT>
+  typename rclcpp::Service<ServiceT>::SharedPtr create_service(const std::string& name, CallbackT callback)
+  {
+    using Request = typename ServiceT::Request;
+    using Response = typename ServiceT::Response;
+    return rclcpp::Node::create_service<ServiceT>(
+      name,
+      [this, name, callback](const std::shared_ptr<Request> request, std::shared_ptr<Response> response)
+      {
+        const auto remember = [&]()
+          {
+            if (isCameraSetting(name))
+            {
+              this->rememberSetting(name, [callback, request]()
+                {
+                  auto response = std::make_shared<Response>();
+                  callback(request, response);
+                  return response->success;
+                });
+            }
+          };
+        if (this->camera_available_)
+        {
+          std::lock_guard<std::recursive_mutex> lock(this->grab_mutex_);
+          if (this->camera_available_)
+          {
+            const std::string error = this->withCamera([&]() {callback(request, response);});
+            if (!error.empty())
+            {
+              RCLCPP_WARN(this->get_logger(), "%s: %s failed: %s", this->camera_name_.c_str(), name.c_str(), error.c_str());
+              response->success = false;
+              setMessage(*response, error, 0);
+            }
+            else if (response->success)
+            {
+              remember();
+            }
+            return;
+          }
+        }
+        remember();
+        response->success = false;
+        setMessage(*response, isCameraSetting(name) ?
+          "Camera not available, the setting is made when it is back" : "Camera not available", 0);
+      });
+  }
+
+  // Not every response has a message
+  template<typename ResponseT>
+  static auto setMessage(ResponseT& response, const std::string& message, int) -> decltype(response.message = message, void())
+  {
+    response.message = message;
+  }
+  template<typename ResponseT>
+  static void setMessage(ResponseT&, const std::string&, long) {}
+
+  /**
+   * @brief Runs an accepted goal in its own thread, so that the executor is not blocked. The goal is
+   * aborted if the camera is away or throws.
+   */
+  template<typename ActionT>
+  void runAction(const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> goal_handle,
+                 void (PylonROS2CameraNode::* execute)(const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>>))
+  {
+    {
+      std::lock_guard<std::mutex> lock(this->stop_mutex_);
+      ++this->active_actions_;
+    }
+    std::thread([this, goal_handle, execute]()
+      {
+        {
+          std::lock_guard<std::recursive_mutex> lock(this->grab_mutex_);
+          const std::string error = this->camera_available_ ?
+            this->withCamera([&]() {(this->*execute)(goal_handle);}) : "Camera not available";
+          if (!error.empty() && goal_handle->is_active())
+          {
+            RCLCPP_WARN(this->get_logger(), "%s: grab action aborted: %s", this->camera_name_.c_str(), error.c_str());
+            auto result = std::make_shared<typename ActionT::Result>();
+            result->success = false;
+            goal_handle->abort(result);
+          }
+        }
+        std::lock_guard<std::mutex> lock(this->stop_mutex_);
+        --this->active_actions_;
+        this->stop_cv_.notify_all();
+      }).detach();
+  }
 
   /**
    * @brief initialize the node interfaces (topics, services, actions, diagnostics)
@@ -188,8 +316,8 @@ protected:
   void initDiagnostics();
 
   /**
-   * @brief Creates the camera instance and starts the services and action servers.
-   * @return false if an error occurred
+   * @brief Creates the camera instance, opens it and applies its startup settings. One attempt.
+   * @return false if there is no such camera or an error occurred
    */
   bool initAndRegister();
 
@@ -200,9 +328,14 @@ protected:
   bool startGrabbing();
 
   /**
-   * @brief Spinning grabbing thread
+   * @brief Spinning grabbing thread: grabs and publishes, and connects a camera that is away again
    */
   virtual void spin();
+
+  /**
+   * @brief Grabs and publishes until the camera is lost or the node ends
+   */
+  void grabWhileConnected();
 
   /**
    * @brief Grabs an image and stores the image in img_raw_msg_
@@ -1576,13 +1709,6 @@ protected:
   void diagnosticsTimerCallback();
 
   /**
-   * @brief Check if service exists
-   * @param service_name Service name
-   * @return true if service exists otherwise false
-   */
-  bool serviceExists(const std::string& service_name);
-
-  /**
    * @brief Generates the subset of points on which the brightness search will be
    * executed in order to speed it up. The subset are the indices of the
    * one-dimensional image_raw data vector. The base generation is done in a
@@ -1835,11 +1961,29 @@ protected:
   // blaze related action
   rclcpp_action::Server<GrabBlazeDataAction>::SharedPtr grab_blaze_data_as_;
 
-  // spinning thread
+  // spinning thread: after the constructor the only one that connects, closes and replaces pylon_camera_
   std::thread spin_thread_;
-  std::atomic<bool> stop_spinning_;
-  // mutex
+  mutable std::mutex stop_mutex_;
+  mutable std::condition_variable stop_cv_;
+  bool stop_requested_{false};
+  // threads of running actions, the destructor waits for them
+  std::size_t active_actions_{0};
+  // held while pylon_camera_ is used
   std::recursive_mutex grab_mutex_;
+
+  // false while the camera is away: only the spinning thread uses pylon_camera_ then
+  std::atomic<bool> camera_available_{false};
+  // for the log and the diagnostics, e.g. "basler_top"
+  std::string camera_name_;
+  std::chrono::steady_clock::time_point available_since_;
+  std::chrono::steady_clock::time_point away_since_;
+  std::chrono::steady_clock::time_point last_retry_log_;
+  std::mutex away_reason_mutex_;
+  std::string away_reason_;
+  // The settings made through services, the latest call of each service, in the order of these calls.
+  // A camera that comes back only has those of the parameters, so they are made again.
+  std::mutex runtime_settings_mutex_;
+  std::vector<std::pair<std::string, std::function<bool()>>> runtime_settings_;
 
   // intern
   std::vector<std::size_t> sampling_indices_;
@@ -1849,7 +1993,7 @@ protected:
   ParameterSequencer sequencer_;
   std::size_t sequence_step_{0};
 
-  bool is_sleeping_{false};
+  std::atomic<bool> is_sleeping_{false};
 
   // diagnostics
   diagnostic_updater::Updater diagnostics_updater_;

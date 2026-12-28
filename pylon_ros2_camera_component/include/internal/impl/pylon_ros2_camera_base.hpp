@@ -231,7 +231,7 @@ GenApi::IFloat& PylonROS2CameraImpl<CameraTraitT>::gamma()
     }
     else
     {
-        throw std::runtime_error("Error while accessing Gamma in PylonROS2CameraImpl<CameraTraitT>");
+        throw FeatureNotAvailable("Error while accessing Gamma in PylonROS2CameraImpl<CameraTraitT>");
     }
 }
 
@@ -411,6 +411,7 @@ bool PylonROS2CameraImpl<CameraTraitT>::startGrabbing(const PylonROS2CameraParam
     }
     catch ( const GenICam::GenericException &e )
     {
+        RCLCPP_ERROR_STREAM(LOGGER_BASE, "An exception while starting to grab occurred: " << e.GetDescription());
         return false;
     }
 

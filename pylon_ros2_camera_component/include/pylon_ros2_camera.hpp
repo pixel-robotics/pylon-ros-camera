@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <map>
@@ -44,6 +45,15 @@
 
 namespace pylon_ros2_camera
 {
+
+/**
+ * A feature the driver needs is not available: the camera does not have it, or it is gone.
+ */
+class FeatureNotAvailable : public std::runtime_error
+{
+public:
+  using std::runtime_error::runtime_error;
+};
 
 // Number of channels for image encoding
 #define CHANNEL_MONO8 1

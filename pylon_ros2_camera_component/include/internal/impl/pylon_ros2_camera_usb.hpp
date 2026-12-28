@@ -321,7 +321,7 @@ GenApi::IFloat& PylonROS2USBCamera::exposureTime()
     }
     else
     {
-        throw std::runtime_error("Error while accessing exposure time in PylonROS2USBCamera");
+        throw FeatureNotAvailable("Error while accessing exposure time in PylonROS2USBCamera");
     }
 }
 
@@ -334,7 +334,7 @@ USBCameraTrait::GainType& PylonROS2USBCamera::gain()
     }
     else
     {
-        throw std::runtime_error("Error while accessing Gain in PylonROS2USBCamera");
+        throw FeatureNotAvailable("Error while accessing Gain in PylonROS2USBCamera");
     }
 }
 
@@ -388,7 +388,7 @@ GenApi::IFloat& PylonROS2USBCamera::autoExposureTimeLowerLimit()
     }
     else
     {
-        throw std::runtime_error("Error while accessing auto exposure time lower limit in PylonROS2USBCamera");
+        throw FeatureNotAvailable("Error while accessing auto exposure time lower limit in PylonROS2USBCamera");
     }
 }
 
@@ -405,7 +405,7 @@ GenApi::IFloat& PylonROS2USBCamera::autoExposureTimeUpperLimit()
     }
     else
     {
-        throw std::runtime_error("Error while accessing auto exposure time upper limit in PylonROS2USBCamera");
+        throw FeatureNotAvailable("Error while accessing auto exposure time upper limit in PylonROS2USBCamera");
     }
 }
 
@@ -418,7 +418,7 @@ USBCameraTrait::GainType& PylonROS2USBCamera::autoGainLowerLimit()
     }
     else
     {
-        throw std::runtime_error("Error while accessing AutoGainLowerLimit in PylonROS2USBCamera");
+        throw FeatureNotAvailable("Error while accessing AutoGainLowerLimit in PylonROS2USBCamera");
     }
 }
 
@@ -431,7 +431,7 @@ USBCameraTrait::GainType& PylonROS2USBCamera::autoGainUpperLimit()
     }
     else
     {
-        throw std::runtime_error("Error while accessing AutoGainUpperLimit in PylonROS2USBCamera");
+        throw FeatureNotAvailable("Error while accessing AutoGainUpperLimit in PylonROS2USBCamera");
     }
 }
 
@@ -444,7 +444,7 @@ GenApi::IFloat& PylonROS2USBCamera::resultingFrameRate()
     }
     else
     {
-        throw std::runtime_error("Error while accessing ResultingFrameRate in PylonROS2USBCamera");
+        throw FeatureNotAvailable("Error while accessing ResultingFrameRate in PylonROS2USBCamera");
     }
 }
 
@@ -457,7 +457,7 @@ USBCameraTrait::AutoTargetBrightnessType& PylonROS2USBCamera::autoTargetBrightne
     }
     else
     {
-        throw std::runtime_error("Error while accessing AutoTargetBrightness in PylonROS2USBCamera");
+        throw FeatureNotAvailable("Error while accessing AutoTargetBrightness in PylonROS2USBCamera");
     }
 }
 
